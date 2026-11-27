@@ -1,0 +1,157 @@
+
+import time
+from pathlib import Path
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+import pyautogui
+from loguru import logger
+
+
+@dataclass
+class MatchResult:
+    x: int
+    y: int
+    width: int
+    height: int
+    confidence: float
+
+    @property
+    def center(self) -> tuple[int, int]:
+        return (
+            self.x + self.width // 2,
+            self.y + self.height // 2,
+        )
+
+
+class VisionEngine:
+
+    def __init__(
+        self,
+        templates_dir="assets/templates",
+        confidence=0.90,
+    ):
+        self.templates_dir = Path(templates_dir)
+        self.confidence = confidence
+
+    def capture(self, region=None):
+        screenshot = pyautogui.screenshot(
+            region=region
+        )
+
+        return cv2.cvtColor(
+            np.array(screenshot),
+            cv2.COLOR_RGB2BGR,
+        )
+
+    def save_screenshot(
+        self,
+        filename,
+        region=None,
+    ):
+        path = Path("storage/screenshots") / filename
+        path.parent.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        image = self.capture(region)
+
+        if not cv2.imwrite(str(path), image):
+            raise RuntimeError(
+                f"Falha ao salvar captura: {path}"
+            )
+
+        logger.info(f"Captura salva: {path}")
+
+        return path
+
+    def find(
+        self,
+        template_name,
+        region=None,
+        confidence=None,
+    ):
+        path = self.templates_dir / template_name
+
+        template = cv2.imread(str(path))
+
+        if template is None:
+            raise FileNotFoundError(
+                f"Template inválido: {path}"
+            )
+
+        screenshot = self.capture(region)
+
+        height, width = template.shape[:2]
+        screen_height, screen_width = screenshot.shape[:2]
+
+        if width > screen_width or height > screen_height:
+            raise ValueError(
+                "Template maior que a área pesquisada"
+            )
+
+        threshold = (
+            self.confidence
+            if confidence is None
+            else confidence
+        )
+
+        result = cv2.matchTemplate(
+            screenshot,
+            template,
+            cv2.TM_CCOEFF_NORMED,
+        )
+
+        _, max_value, _, max_location = cv2.minMaxLoc(
+            result
+        )
+
+        logger.debug(
+            f"Template: {template_name} | "
+            f"Confiança: {max_value:.2%}"
+        )
+
+        if max_value < threshold:
+            return None
+
+        offset_x = region[0] if region else 0
+        offset_y = region[1] if region else 0
+
+        return MatchResult(
+            x=max_location[0] + offset_x,
+            y=max_location[1] + offset_y,
+            width=width,
+            height=height,
+            confidence=max_value,
+        )
+
+    def wait_for(
+        self,
+        template_name,
+        timeout=30,
+        region=None,
+        confidence=None,
+    ):
+        deadline = time.monotonic() + timeout
+
+        while time.monotonic() < deadline:
+
+            match = self.find(
+                template_name,
+                region=region,
+                confidence=confidence,
+            )
+
+            if match:
+                logger.success(
+                    f"Elemento localizado: {template_name}"
+                )
+                return match
+
+            time.sleep(0.5)
+
+        raise TimeoutError(
+            f"Elemento não encontrado: {template_name}"
+        )
