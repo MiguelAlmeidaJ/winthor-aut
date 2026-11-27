@@ -437,15 +437,32 @@ class PortalClient:
             f"Região de reconhecimento: {icon_region}"
         )
 
-        icon = self.vision.wait_for_any(
-            templates=(
-                "portal/icon_winthor_normal.png",
-                "portal/icon_winthor.png",
-            ),
-            region=icon_region,
-            confidence=0.97,
-            timeout=15,
-        )
+        try:
+
+            icon = self.wait_for_winthor_icon(
+                region=icon_region,
+                timeout=15,
+            )
+
+        except TimeoutError:
+
+            logger.error(
+                "Falha no reconhecimento do ícone WinThor"
+            )
+
+            if win32gui.GetForegroundWindow() == self.window.handle:
+
+                self.vision.save_screenshot(
+                    "portal_recognition_failure.png",
+                    region=portal_region,
+                )
+
+                self.vision.save_screenshot(
+                    "portal_icon_failure.png",
+                    region=icon_region,
+                )
+
+            raise
 
         self.input.assert_focus()
 
@@ -510,6 +527,95 @@ class PortalClient:
         )
 
         return previous_handles
+
+
+    def wait_for_winthor_icon(
+        self,
+        region,
+        timeout=15,
+    ):
+
+        deadline = time.monotonic() + timeout
+
+        while time.monotonic() < deadline:
+
+            self.input.assert_focus()
+
+            if self.get_winthor_icon_region() != region:
+                raise RuntimeError(
+                    "Região de reconhecimento alterada"
+                )
+
+            symbol = self.vision.find(
+                "portal/symbol_winthor.png",
+                region=region,
+                confidence=0.90,
+            )
+
+            label = self.vision.find(
+                "portal/label_winthor.png",
+                region=region,
+                confidence=0.95,
+            )
+
+            if symbol is None or label is None:
+                time.sleep(0.5)
+                continue
+
+            symbol_x, symbol_y = symbol.center
+            label_x, label_y = label.center
+
+            horizontal_distance = abs(
+                symbol_x - label_x
+            )
+
+            vertical_distance = (
+                label_y - symbol_y
+            )
+
+            if horizontal_distance > 12:
+
+                logger.warning(
+                    "Símbolo e texto desalinhados"
+                )
+
+                time.sleep(0.5)
+                continue
+
+            if not 15 <= vertical_distance <= 60:
+
+                logger.warning(
+                    "Distância vertical inválida"
+                )
+
+                time.sleep(0.5)
+                continue
+
+            self.input.assert_focus()
+
+            logger.success(
+                "Reconhecimento duplo do WinThor validado"
+            )
+
+            logger.info(
+                f"Símbolo: {symbol.confidence:.2%}"
+            )
+
+            logger.info(
+                f"Texto: {label.confidence:.2%}"
+            )
+
+            logger.debug(
+                f"Alinhamento: {horizontal_distance}px | "
+                f"Distância: {vertical_distance}px"
+            )
+
+            return symbol
+
+        raise TimeoutError(
+            "Não foi possível validar o símbolo "
+            "e o texto do WinThor"
+        )
 
     def wait_for_new_window(
         self,
