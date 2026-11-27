@@ -1,0 +1,421 @@
+import psutil
+import win32gui
+import win32con
+import win32process
+
+from pywinauto import Desktop
+
+import time
+
+from loguru import logger
+
+from src.core.app_controller import AppController
+from src.core.authentication import CloudAuthentication
+from src.core.vision import VisionEngine
+from src.core.input_controller import InputController
+
+
+class PortalClient:
+
+    def __init__(self, dry_run=True):
+        self.controller = AppController()
+        self.vision = VisionEngine()
+
+        self.authentication = CloudAuthentication()
+
+        self.dry_run = dry_run
+        self.window = None
+        self.input = None
+
+    def attach(self):
+        windows = [
+            window
+            for window in self.controller.get_windows()
+            if window.title.casefold().startswith(
+                "totvs cloud - linha winthor -"
+            )
+        ]
+
+        if len(windows) != 1:
+            raise RuntimeError(
+                "Portal TOTVS não identificado "
+                "de forma inequívoca"
+            )
+
+        self.window = windows[0]
+
+        self.controller.focus(
+            self.window.handle
+        )
+
+        self.input = InputController(
+            vision=self.vision,
+            target_handle=self.window.handle,
+            dry_run=self.dry_run,
+        )
+
+        time.sleep(0.5)
+
+        self.input.assert_focus()
+
+        logger.success("Portal TOTVS conectado")
+
+        return self
+
+    def get_region(self):
+        if self.window is None:
+            raise RuntimeError("Portal não conectado")
+
+        return self.authentication.get_region(
+            self.window.handle
+        )
+        
+    
+    def wait_for_disconnect_dialog(self, timeout=30):
+        deadline = time.monotonic() + timeout
+        desktop = Desktop(backend="win32")
+
+        detected = set()
+
+        logger.info(
+            "Aguardando confirmação de desconexão"
+        )
+
+        while time.monotonic() < deadline:
+
+            handles = set()
+
+            # Prioriza a janela em primeiro plano.
+            foreground = win32gui.GetForegroundWindow()
+
+            if foreground:
+                handles.add(foreground)
+
+            # Complementa a busca com as demais janelas.
+            def enum_callback(handle, _):
+                handles.add(handle)
+                return True
+
+            win32gui.EnumWindows(
+                enum_callback,
+                None,
+            )
+
+            candidates = []
+
+            for handle in handles:
+                try:
+                    if not win32gui.IsWindow(handle):
+                        continue
+
+                    _, pid = (
+                        win32process.GetWindowThreadProcessId(
+                            handle
+                        )
+                    )
+
+                    if pid != self.window.pid:
+                        continue
+
+                    if not win32gui.IsWindowVisible(handle):
+                        continue
+
+                    if handle == self.window.handle:
+                        continue
+
+                    raw_title = win32gui.GetWindowText(
+                        handle
+                    )
+
+                    title = self.controller.normalize_title(
+                        raw_title
+                    )
+
+                    window_class = win32gui.GetClassName(
+                        handle
+                    )
+
+                    identity = (handle, title)
+
+                    if identity not in detected:
+                        detected.add(identity)
+
+                        logger.debug(
+                            f"Janela detectada: {title!r} | "
+                            f"Handle: {handle} | "
+                            f"Classe: {window_class}"
+                        )
+
+                    if title.strip().casefold() != (
+                        "janela do programa"
+                    ):
+                        continue
+
+                    left, top, right, bottom = (
+                        win32gui.GetWindowRect(handle)
+                    )
+
+                    if right <= left or bottom <= top:
+                        continue
+
+                    candidates.append(handle)
+
+                except Exception as error:
+                    logger.debug(
+                        f"Falha ao inspecionar janela: {error}"
+                    )
+
+            if len(candidates) > 1:
+                raise RuntimeError(
+                    "Múltiplas janelas de confirmação"
+                )
+
+            if len(candidates) == 1:
+                handle = candidates[0]
+
+                logger.success(
+                    f"Confirmação localizada: {handle}"
+                )
+
+                return desktop.window(
+                    handle=handle
+                ).wrapper_object()
+
+            time.sleep(0.5)
+
+        raise TimeoutError(
+            "Confirmação de desconexão não localizada"
+        )
+
+        
+    def disconnect(self, timeout=30):
+        if self.window is None:
+            raise RuntimeError("Portal não conectado")
+
+        handle = self.window.handle
+        pid = self.window.pid
+
+        process = psutil.Process(pid)
+
+        other_windows = [
+            window
+            for window in self.controller.get_windows()
+            if window.pid == pid
+            and window.handle != handle
+        ]
+
+        if other_windows:
+            raise RuntimeError(
+                "Existem outras janelas abertas na sessão"
+            )
+
+        self.input.assert_focus()
+
+        if self.dry_run:
+            logger.info("[DRY-RUN] Solicitar desconexão")
+            logger.info("[DRY-RUN] Validar confirmação")
+            logger.info("[DRY-RUN] Clicar em OK")
+            return
+
+        logger.info("Enviando WM_CLOSE ao portal")
+
+        win32gui.PostMessage(
+            handle,
+            win32con.WM_CLOSE,
+            0,
+            0,
+        )
+
+        dialog = self.wait_for_disconnect_dialog()
+
+        logger.success(
+            "Janela de confirmação localizada"
+        )
+
+        dialog.set_focus()
+
+        time.sleep(0.5)
+
+        dialog_input = InputController(
+            vision=self.vision,
+            target_handle=dialog.handle,
+            dry_run=False,
+        )
+
+        dialog_input.assert_focus()
+
+        region = self.authentication.get_region(
+            dialog.handle
+        )
+
+        self.vision.wait_for(
+            "portal/disconnect_message.png",
+            region=region,
+            confidence=0.97,
+            timeout=10,
+        )
+
+        logger.success(
+            "Mensagem de desconexão validada"
+        )
+
+        button = self.vision.wait_for(
+            "portal/btn_ok.png",
+            region=region,
+            confidence=0.97,
+            timeout=10,
+        )
+
+        dialog_input.assert_focus()
+
+        if self.authentication.get_region(
+            dialog.handle
+        ) != region:
+            raise RuntimeError(
+                "Janela de confirmação mudou de posição"
+            )
+
+        point_handle = win32gui.WindowFromPoint(
+            button.center
+        )
+
+        root_handle = win32gui.GetAncestor(
+            point_handle,
+            2,
+        )
+
+        if root_handle != dialog.handle:
+            raise RuntimeError(
+                "Botão não pertence à janela de confirmação"
+            )
+
+        _, current_pid = (
+            win32process.GetWindowThreadProcessId(
+                dialog.handle
+            )
+        )
+
+        if current_pid != pid:
+            raise RuntimeError(
+                "Processo de confirmação divergente"
+            )
+
+        logger.info("Confirmando desconexão")
+
+        dialog_input.click_at(*button.center)
+
+        deadline = time.monotonic() + timeout
+
+        while time.monotonic() < deadline:
+
+            if not process.is_running():
+
+                logger.success(
+                    "App Controller encerrado com sucesso"
+                )
+
+                self.window = None
+                self.input = None
+
+                return
+
+            time.sleep(0.5)
+
+        raise TimeoutError(
+            "Desconexão solicitada, mas o processo "
+            "continua em execução"
+        )
+
+
+    def open_winthor(self):
+        if self.window is None:
+            raise RuntimeError("Portal não conectado")
+
+        self.input.assert_focus()
+
+        existing_windows = [
+            window
+            for window in self.controller.get_windows()
+            if window.pid == self.window.pid
+            and window.title.casefold().startswith(
+                "winthor"
+            )
+        ]
+
+        if existing_windows:
+            raise RuntimeError(
+                "Já existe uma janela WinThor aberta. "
+                "Feche-a antes deste teste."
+            )
+
+        previous_handles = {
+            window.handle
+            for window in self.controller.get_windows()
+        }
+
+        region = self.get_region()
+
+        icon = self.vision.wait_for(
+            "portal/icon_winthor.png",
+            region=region,
+            confidence=0.97,
+            timeout=15,
+        )
+
+        self.input.assert_focus()
+
+        if self.get_region() != region:
+            raise RuntimeError(
+                "A janela do portal mudou de posição"
+            )
+
+        logger.info("Ícone do WinThor localizado")
+
+        x, y = icon.center
+
+        self.input.click_at(
+            x,
+            y,
+            clicks=2,
+        )
+
+        if self.dry_run:
+            logger.success(
+                "[DRY-RUN] Abertura do WinThor simulada"
+            )
+            return previous_handles
+
+        logger.info(
+            "Solicitação de abertura do WinThor enviada"
+        )
+
+        return previous_handles
+
+    def wait_for_new_window(
+        self,
+        previous_handles,
+        timeout=60,
+    ):
+        deadline = time.monotonic() + timeout
+
+        while time.monotonic() < deadline:
+            for window in self.controller.get_windows():
+
+                if window.pid != self.window.pid:
+                    continue
+
+                if window.handle in previous_handles:
+                    continue
+
+                logger.success(
+                    f"Nova janela detectada: {window.title}"
+                )
+
+                return window
+
+            time.sleep(0.5)
+
+        raise TimeoutError(
+            "Nenhuma nova janela identificada "
+            "após abrir o WinThor"
+        )

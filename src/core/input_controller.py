@@ -74,6 +74,46 @@ class InputController:
         )
 
         return match
+    
+    def clear_field(self):
+        self.assert_focus()
+
+        if self.dry_run:
+            logger.info("[DRY-RUN] Limpar campo")
+            return
+
+        pyautogui.press("end")
+
+        self.assert_focus()
+
+        pyautogui.keyDown("shift")
+
+        try:
+            pyautogui.press("home")
+        finally:
+            pyautogui.keyUp("shift")
+
+        self.assert_focus()
+
+        pyautogui.press("backspace")
+
+        # Proteção adicional caso a seleção
+        # não seja interpretada corretamente.
+        pyautogui.press(
+            "delete",
+            presses=100,
+            interval=0.01,
+        )
+
+        pyautogui.press("home")
+
+        pyautogui.press(
+            "backspace",
+            presses=100,
+            interval=0.01,
+        )
+
+        logger.debug("Comandos de limpeza enviados")
 
     def write(self, text, interval=0.05):
         self.assert_focus()

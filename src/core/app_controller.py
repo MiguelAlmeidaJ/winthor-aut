@@ -53,7 +53,10 @@ class AppController:
         if not title:
             return ""
 
-        pattern = r"^(TOTVS|WinThor|\d{1,6}\s*-)"
+        pattern = (
+            r"^(TOTVS|WinThor|PC Sistemas|"
+            r"Janela do Programa|\d{1,6}\s*-)"
+        )
 
         if re.match(
             pattern,
