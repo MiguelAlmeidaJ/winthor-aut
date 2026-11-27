@@ -13,11 +13,17 @@ from src.core.portal import PortalClient
 
 def main():
 
-    portal = PortalClient(
-        dry_run=True
-    )
+    portal = PortalClient(dry_run=True)
 
     portal.attach()
+
+    portal_region = portal.get_region()
+
+    if portal_region != (0, 0, 1920, 1030):
+
+        raise RuntimeError(
+            f"Região do portal inesperada: {portal_region}"
+        )
 
     region = portal.get_winthor_icon_region()
 
@@ -28,27 +34,35 @@ def main():
     symbol = portal.vision.find(
         "portal/symbol_winthor.png",
         region=region,
-        confidence=0.90,
+        confidence=0.98,
     )
 
     label = portal.vision.find(
         "portal/label_winthor.png",
         region=region,
-        confidence=0.95,
+        confidence=0.80,
     )
 
     if symbol is None:
         raise RuntimeError(
-            "Símbolo WinThor não reconhecido"
+            "Símbolo não reconhecido"
         )
 
     if label is None:
         raise RuntimeError(
-            "Texto WinThor não reconhecido"
+            "Texto não reconhecido"
         )
 
-    symbol_x, symbol_y = symbol.center
-    label_x, label_y = label.center
+    sx, sy = symbol.center
+    lx, ly = label.center
+
+    horizontal = abs(sx - lx)
+    vertical = ly - sy
+
+    left, top, width, height = region
+
+    relative_x = sx - left
+    relative_y = sy - top
 
     logger.info(
         f"Símbolo: {symbol.confidence:.2%} "
@@ -60,41 +74,53 @@ def main():
         f"| Centro: {label.center}"
     )
 
-    horizontal_distance = abs(
-        symbol_x - label_x
-    )
-
-    vertical_distance = (
-        label_y - symbol_y
+    logger.info(
+        f"Desalinhamento horizontal: {horizontal}px"
     )
 
     logger.info(
-        f"Deslocamento horizontal: "
-        f"{horizontal_distance}px"
+        f"Distância vertical: {vertical}px"
     )
 
     logger.info(
-        f"Distância vertical: "
-        f"{vertical_distance}px"
+        f"Posição relativa do símbolo: "
+        f"({relative_x}, {relative_y})"
     )
 
-    if horizontal_distance > 12:
-        raise RuntimeError(
-            "Símbolo e texto desalinhados"
+    validations = {
+        "Alinhamento horizontal": horizontal <= 6,
+
+        "Distância vertical": 30 <= vertical <= 38,
+
+        "Posição horizontal": 57 <= relative_x <= 69,
+
+        "Posição vertical": 35 <= relative_y <= 47,
+    }
+
+    for name, valid in validations.items():
+
+        if not valid:
+
+            logger.error(
+                f"Validação recusada: {name}"
+            )
+
+            raise RuntimeError(
+                f"Validação geométrica inválida: {name}"
+            )
+
+        logger.success(
+            f"Validação aprovada: {name}"
         )
 
-    if not 15 <= vertical_distance <= 60:
-        raise RuntimeError(
-            "Posição relativa inválida"
-        )
+    portal.input.assert_focus()
 
     logger.success(
-        "Reconhecimento duplo validado"
+        "Reconhecimento visual e geométrico validado"
     )
 
     logger.info(
-        f"Coordenada candidata para clique: "
-        f"{symbol.center}"
+        f"Coordenada candidata: {symbol.center}"
     )
 
     logger.success(

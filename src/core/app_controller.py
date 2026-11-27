@@ -112,7 +112,10 @@ class AppController:
     def is_running(self) -> bool:
         return bool(self.get_processes())
 
-    def get_windows(self) -> list[WindowInfo]:
+    def get_windows(
+        self,
+        include_embedded: bool = False,
+    ) -> list[WindowInfo]:
         windows = []
 
         pids = {
@@ -139,7 +142,9 @@ class AppController:
                 rect = window.rectangle()
 
                 if rect.width() <= 0 or rect.height() <= 0:
-                    continue
+
+                    if not include_embedded:
+                        continue
 
                 title = self.normalize_title(
                     window.window_text()

@@ -535,11 +535,34 @@ class PortalClient:
         timeout=15,
     ):
 
+        expected_portal_region = (
+            0, 0, 1920, 1030
+        )
+
+        expected_icon_region = (
+            739, 77, 115, 113
+        )
+
+        if self.get_region() != expected_portal_region:
+            raise RuntimeError(
+                "Resolução do portal não homologada"
+            )
+
+        if region != expected_icon_region:
+            raise RuntimeError(
+                "Região do ícone não homologada"
+            )
+
         deadline = time.monotonic() + timeout
 
         while time.monotonic() < deadline:
 
             self.input.assert_focus()
+
+            if self.get_region() != expected_portal_region:
+                raise RuntimeError(
+                    "Região do portal alterada"
+                )
 
             if self.get_winthor_icon_region() != region:
                 raise RuntimeError(
@@ -549,73 +572,117 @@ class PortalClient:
             symbol = self.vision.find(
                 "portal/symbol_winthor.png",
                 region=region,
-                confidence=0.90,
+                confidence=0.98,
             )
 
-            label = self.vision.find(
+            if symbol is None:
+                time.sleep(0.5)
+                continue
+
+            labels = []
+
+            for template in (
                 "portal/label_winthor.png",
-                region=region,
-                confidence=0.95,
-            )
+                "portal/label_winthor_focused.png",
+            ):
 
-            if symbol is None or label is None:
+                match = self.vision.find(
+                    template,
+                    region=region,
+                    confidence=0.95,
+                )
+
+                if match is not None:
+                    labels.append(
+                        (template, match)
+                    )
+
+            if not labels:
                 time.sleep(0.5)
                 continue
 
-            symbol_x, symbol_y = symbol.center
-            label_x, label_y = label.center
+            sx, sy = symbol.center
 
-            horizontal_distance = abs(
-                symbol_x - label_x
-            )
+            left, top, width, height = region
 
-            vertical_distance = (
-                label_y - symbol_y
-            )
+            relative_x = sx - left
+            relative_y = sy - top
 
-            if horizontal_distance > 12:
-
+            if not (
+                57 <= relative_x <= 69
+                and 35 <= relative_y <= 47
+            ):
                 logger.warning(
-                    "Símbolo e texto desalinhados"
+                    "Posição do símbolo inválida"
                 )
 
                 time.sleep(0.5)
                 continue
 
-            if not 15 <= vertical_distance <= 60:
+            # Prioriza os templates de maior confiança.
+            labels.sort(
+                key=lambda item: item[1].confidence,
+                reverse=True,
+            )
 
-                logger.warning(
-                    "Distância vertical inválida"
+            for template, label in labels:
+
+                lx, ly = label.center
+
+                horizontal = abs(sx - lx)
+                vertical = ly - sy
+
+                if horizontal > 6:
+                    continue
+
+                if not 30 <= vertical <= 38:
+                    continue
+
+                self.input.assert_focus()
+
+                if self.get_region() != expected_portal_region:
+                    raise RuntimeError(
+                        "Portal mudou de posição"
+                    )
+
+                logger.success(
+                    "Reconhecimento visual e "
+                    "geométrico validado"
                 )
 
-                time.sleep(0.5)
-                continue
+                logger.info(
+                    f"Símbolo: "
+                    f"{symbol.confidence:.2%}"
+                )
 
-            self.input.assert_focus()
+                logger.info(
+                    f"Texto: "
+                    f"{label.confidence:.2%}"
+                )
 
-            logger.success(
-                "Reconhecimento duplo do WinThor validado"
-            )
+                logger.info(
+                    f"Template utilizado: {template}"
+                )
 
-            logger.info(
-                f"Símbolo: {symbol.confidence:.2%}"
-            )
+                logger.debug(
+                    f"Alinhamento: {horizontal}px | "
+                    f"Distância: {vertical}px"
+                )
 
-            logger.info(
-                f"Texto: {label.confidence:.2%}"
-            )
+                logger.debug(
+                    f"Posição relativa: "
+                    f"({relative_x}, {relative_y})"
+                )
 
-            logger.debug(
-                f"Alinhamento: {horizontal_distance}px | "
-                f"Distância: {vertical_distance}px"
-            )
+                return symbol
 
-            return symbol
+            time.sleep(0.5)
 
         raise TimeoutError(
             "Não foi possível validar o símbolo "
             "e o texto do WinThor"
         )
+
 
     def wait_for_new_window(
         self,

@@ -1,0 +1,928 @@
+]633;E;{     for file in         src/core/winthor.py         src/core/vision.py         src/core/input_controller.py         src/core/app_controller.py\x3b     do         echo ""\x3b         echo "========== $file =========="\x3b         cat "$file"\x3b     done\x3b } > diagnostico_core.txt;bdeb830a-c373-4e26-bb64-4547089af2ba]633;C
+========== src/core/winthor.py ==========
+
+import re
+import time
+
+import pyautogui
+import win32gui
+
+from loguru import logger
+
+from src.core.app_controller import AppController
+from src.core.vision import VisionEngine
+from src.core.input_controller import InputController
+
+
+class WinThorClient:
+
+    def __init__(self, dry_run=True):
+        self.controller = AppController()
+        self.vision = VisionEngine()
+        self.dry_run = dry_run
+
+        self.window = None
+        self.input = None
+
+    def attach(self):
+        logger.info("Conectando à sessão do WinThor")
+
+        self.window = self.controller.get_winthor_window()
+
+        self.controller.focus(self.window.handle)
+
+        self.input = InputController(
+            vision=self.vision,
+            target_handle=self.window.handle,
+            dry_run=self.dry_run,
+        )
+
+        time.sleep(1)
+
+        self.input.assert_focus()
+        self.ensure_main_screen()
+
+        logger.success("Sessão do WinThor localizada")
+
+        return self
+
+    def get_region(self):
+        if self.window is None:
+            raise RuntimeError("WinThor ainda não conectado")
+
+        handle = self.window.handle
+
+        left, top, right, bottom = (
+            win32gui.GetClientRect(handle)
+        )
+
+        left, top = win32gui.ClientToScreen(
+            handle, (left, top)
+        )
+
+        right, bottom = win32gui.ClientToScreen(
+            handle, (right, bottom)
+        )
+
+        screen_width, screen_height = pyautogui.size()
+
+        left = max(0, left)
+        top = max(0, top)
+        right = min(screen_width, right)
+        bottom = min(screen_height, bottom)
+
+        width = right - left
+        height = bottom - top
+
+        if width <= 0 or height <= 0:
+            raise RuntimeError("Região da janela inválida")
+
+        return left, top, width, height
+
+    def ensure_main_screen(self):
+        self.input.assert_focus()
+
+        region = self.get_region()
+
+        templates = (
+            "winthor/main_screen.png",
+            "winthor/label_routine.png",
+            "winthor/btn_open_routine.png",
+        )
+
+        for template in templates:
+            self.vision.wait_for(
+                template,
+                region=region,
+                timeout=15,
+            )
+
+    def open_routine(self, routine_code):
+        code = str(routine_code).strip()
+
+        if not code.isascii() or not code.isdigit():
+            raise ValueError("Código de rotina inválido")
+
+        self.ensure_main_screen()
+
+        region = self.get_region()
+
+        label = self.vision.wait_for(
+            "winthor/label_routine.png",
+            region=region,
+            timeout=10,
+        )
+
+        button = self.vision.wait_for(
+            "winthor/btn_open_routine.png",
+            region=region,
+            timeout=10,
+        )
+
+        label_right = label.x + label.width
+        button_left = button.x
+
+        gap = button_left - label_right
+
+        if not 15 <= gap <= 200:
+            raise RuntimeError(
+                "Posição do campo Rotina inválida"
+            )
+
+        if abs(label.center[1] - button.center[1]) > 15:
+            raise RuntimeError("Elementos desalinhados")
+
+        field_x = label_right + gap // 2
+        field_y = button.center[1]
+
+        logger.info(f"Abrindo rotina: {code}")
+
+        self.input.click_at(field_x, field_y)
+        self.input.hotkey("ctrl", "a")
+        self.input.write(code)
+
+        time.sleep(0.5)
+
+        self.input.press("enter")
+
+        if self.dry_run:
+            logger.success(
+                "[DRY-RUN] Sequência simulada"
+            )
+            return
+
+        logger.info(
+            f"Solicitação de abertura da rotina {code} enviada"
+        )
+
+    def wait_for_routine_window(
+        self,
+        previous_handles: set[int],
+        routine_code: str,
+        timeout: int = 30,
+    ):
+        deadline = time.monotonic() + timeout
+
+        code = str(routine_code)
+        detected_handles = set()
+
+        while time.monotonic() < deadline:
+
+            windows = self.controller.get_windows()
+
+            for window in windows:
+
+                if window.handle in previous_handles:
+                    continue
+
+                if window.pid != self.window.pid:
+                    continue
+
+                if not window.title:
+                    continue
+
+                if window.handle not in detected_handles:
+                    logger.info(
+                        f"Nova janela detectada: {window.title}"
+                    )
+
+                    detected_handles.add(window.handle)
+
+                if not re.match(
+                    rf"^{re.escape(code)}\s*-",
+                    window.title,
+                ):
+                    continue
+
+                logger.success(
+                    f"Janela da rotina {code} identificada"
+                )
+
+                return window
+
+            time.sleep(0.5)
+
+        raise TimeoutError(
+            f"Não foi possível identificar a janela "
+            f"da rotina {code} em {timeout}s"
+        )
+
+    def close_routine(self, routine, timeout=30):
+
+        if self.window is None:
+            raise RuntimeError("WinThor não conectado")
+
+        if routine.handle == self.window.handle:
+            raise RuntimeError(
+                "Não é permitido fechar a janela principal"
+            )
+
+        if routine.pid != self.window.pid:
+            raise RuntimeError(
+                "A rotina pertence a outra sessão"
+            )
+
+        if not re.match(r"^\d+\s*-", routine.title):
+            raise RuntimeError(
+                "A janela não possui título de rotina válido"
+            )
+
+        current = next(
+            (
+                window
+                for window in self.controller.get_windows()
+                if window.handle == routine.handle
+                and window.pid == routine.pid
+                and window.title == routine.title
+            ),
+            None,
+        )
+
+        if current is None:
+            raise RuntimeError(
+                "Janela da rotina não está disponível"
+            )
+
+        logger.info(
+            f"Encerrando rotina: {routine.title}"
+        )
+
+        if self.dry_run:
+            logger.info(
+                "[DRY-RUN] Encerrar rotina"
+            )
+            return
+
+        self.controller.focus(routine.handle)
+
+        routine_input = InputController(
+            vision=self.vision,
+            target_handle=routine.handle,
+            dry_run=False,
+        )
+
+        routine_input.assert_focus()
+        routine_input.hotkey("alt", "f4")
+
+        deadline = time.monotonic() + timeout
+
+        while time.monotonic() < deadline:
+
+            if not win32gui.IsWindow(routine.handle):
+
+                logger.info(
+                    "Janela da rotina encerrada"
+                )
+
+                self.controller.focus(
+                    self.window.handle
+                )
+
+                time.sleep(0.5)
+
+                self.ensure_main_screen()
+
+                logger.success(
+                    "Rotina encerrada e tela principal validada"
+                )
+
+                return
+
+            time.sleep(0.5)
+
+        raise TimeoutError(
+            "A rotina não foi encerrada. "
+            "Verifique se existe uma confirmação pendente."
+        )
+
+========== src/core/vision.py ==========
+
+import time
+from pathlib import Path
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+import pyautogui
+from loguru import logger
+
+
+@dataclass
+class MatchResult:
+    x: int
+    y: int
+    width: int
+    height: int
+    confidence: float
+
+    @property
+    def center(self) -> tuple[int, int]:
+        return (
+            self.x + self.width // 2,
+            self.y + self.height // 2,
+        )
+
+
+class VisionEngine:
+
+    def __init__(
+        self,
+        templates_dir="assets/templates",
+        confidence=0.90,
+    ):
+        self.templates_dir = Path(templates_dir)
+        self.confidence = confidence
+
+    def capture(self, region=None):
+        screenshot = pyautogui.screenshot(
+            region=region
+        )
+
+        return cv2.cvtColor(
+            np.array(screenshot),
+            cv2.COLOR_RGB2BGR,
+        )
+
+    def save_screenshot(
+        self,
+        filename,
+        region=None,
+    ):
+        path = Path("storage/screenshots") / filename
+        path.parent.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        image = self.capture(region)
+
+        if not cv2.imwrite(str(path), image):
+            raise RuntimeError(
+                f"Falha ao salvar captura: {path}"
+            )
+
+        logger.info(f"Captura salva: {path}")
+
+        return path
+
+    def find(
+        self,
+        template_name,
+        region=None,
+        confidence=None,
+    ):
+        path = self.templates_dir / template_name
+
+        template = cv2.imread(str(path))
+
+        if template is None:
+            raise FileNotFoundError(
+                f"Template inválido: {path}"
+            )
+
+        screenshot = self.capture(region)
+
+        height, width = template.shape[:2]
+        screen_height, screen_width = screenshot.shape[:2]
+
+        if width > screen_width or height > screen_height:
+            raise ValueError(
+                "Template maior que a área pesquisada"
+            )
+
+        threshold = (
+            self.confidence
+            if confidence is None
+            else confidence
+        )
+
+        result = cv2.matchTemplate(
+            screenshot,
+            template,
+            cv2.TM_CCOEFF_NORMED,
+        )
+
+        _, max_value, _, max_location = cv2.minMaxLoc(
+            result
+        )
+
+        logger.debug(
+            f"Template: {template_name} | "
+            f"Confiança: {max_value:.2%}"
+        )
+
+        if max_value < threshold:
+            return None
+
+        offset_x = region[0] if region else 0
+        offset_y = region[1] if region else 0
+
+        return MatchResult(
+            x=max_location[0] + offset_x,
+            y=max_location[1] + offset_y,
+            width=width,
+            height=height,
+            confidence=max_value,
+        )
+
+
+    def wait_for_any(
+        self,
+        templates,
+        timeout=30,
+        region=None,
+        confidence=None,
+    ):
+        deadline = time.monotonic() + timeout
+
+        while time.monotonic() < deadline:
+
+            matches = []
+
+            for template in templates:
+
+                match = self.find(
+                    template,
+                    region=region,
+                    confidence=confidence,
+                )
+
+                if match is not None:
+                    matches.append(
+                        (template, match)
+                    )
+
+            if matches:
+
+                template, best_match = max(
+                    matches,
+                    key=lambda item: item[1].confidence,
+                )
+
+                logger.success(
+                    f"Template localizado: {template} | "
+                    f"Confiança: "
+                    f"{best_match.confidence:.2%}"
+                )
+
+                return best_match
+
+            time.sleep(0.5)
+
+        raise TimeoutError(
+            f"Nenhum template localizado: {templates}"
+        )
+
+
+    def wait_for(
+        self,
+        template_name,
+        timeout=30,
+        region=None,
+        confidence=None,
+    ):
+        deadline = time.monotonic() + timeout
+
+        while time.monotonic() < deadline:
+
+            match = self.find(
+                template_name,
+                region=region,
+                confidence=confidence,
+            )
+
+            if match:
+                logger.success(
+                    f"Elemento localizado: {template_name}"
+                )
+                return match
+
+            time.sleep(0.5)
+
+        raise TimeoutError(
+            f"Elemento não encontrado: {template_name}"
+        )
+
+========== src/core/input_controller.py ==========
+
+import pyautogui
+import win32gui
+
+from loguru import logger
+
+from src.core.vision import VisionEngine
+
+
+class InputController:
+
+    def __init__(
+        self,
+        vision: VisionEngine,
+        target_handle: int,
+        dry_run=True,
+    ):
+        self.vision = vision
+        self.target_handle = target_handle
+        self.dry_run = dry_run
+
+        pyautogui.FAILSAFE = True
+        pyautogui.PAUSE = 0.25
+
+    def assert_focus(self):
+        foreground = win32gui.GetForegroundWindow()
+
+        if foreground != self.target_handle:
+            raise RuntimeError(
+                "A janela alvo perdeu o foco. "
+                "Operação interrompida."
+            )
+
+    def click_image(
+        self,
+        template_name,
+        timeout=30,
+        clicks=1,
+        region=None,
+    ):
+        self.assert_focus()
+
+        match = self.vision.wait_for(
+            template_name,
+            timeout=timeout,
+            region=region,
+        )
+
+        x, y = match.center
+
+        self.assert_focus()
+
+        left, top, right, bottom = (
+            win32gui.GetWindowRect(self.target_handle)
+        )
+
+        if not (left <= x < right and top <= y < bottom):
+            raise RuntimeError(
+                "Elemento localizado fora da janela alvo"
+            )
+
+        if self.dry_run:
+            logger.info(
+                f"[DRY-RUN] Clique em {template_name}: "
+                f"({x}, {y})"
+            )
+            return match
+
+        pyautogui.click(
+            x,
+            y,
+            clicks=clicks,
+            interval=0.15,
+        )
+
+        return match
+    
+    def clear_field(self):
+        self.assert_focus()
+
+        if self.dry_run:
+            logger.info("[DRY-RUN] Limpar campo")
+            return
+
+        pyautogui.press("end")
+
+        self.assert_focus()
+
+        pyautogui.keyDown("shift")
+
+        try:
+            pyautogui.press("home")
+        finally:
+            pyautogui.keyUp("shift")
+
+        self.assert_focus()
+
+        pyautogui.press("backspace")
+
+        # Proteção adicional caso a seleção
+        # não seja interpretada corretamente.
+        pyautogui.press(
+            "delete",
+            presses=100,
+            interval=0.01,
+        )
+
+        pyautogui.press("home")
+
+        pyautogui.press(
+            "backspace",
+            presses=100,
+            interval=0.01,
+        )
+
+        logger.debug("Comandos de limpeza enviados")
+
+    def write(self, text, interval=0.05):
+        self.assert_focus()
+
+        if self.dry_run:
+            logger.info("[DRY-RUN] Entrada de texto")
+            return
+
+        pyautogui.write(
+            str(text),
+            interval=interval,
+        )
+
+    def press(self, key):
+        self.assert_focus()
+
+        if self.dry_run:
+            logger.info(f"[DRY-RUN] Tecla: {key}")
+            return
+
+        pyautogui.press(key)
+
+    def hotkey(self, *keys):
+        self.assert_focus()
+
+        if self.dry_run:
+            logger.info("[DRY-RUN] Atalho de teclado")
+            return
+
+        pyautogui.hotkey(*keys)
+
+    def click_at(self, x, y, clicks=1):
+        self.assert_focus()
+
+        left, top, right, bottom = (
+            win32gui.GetWindowRect(self.target_handle)
+        )
+
+        if not (left <= x < right and top <= y < bottom):
+            raise RuntimeError(
+                "Coordenada fora da janela alvo"
+            )
+
+        if self.dry_run:
+            logger.info(
+                f"[DRY-RUN] Clique em ({x}, {y})"
+            )
+            return
+
+        pyautogui.click(
+            x,
+            y,
+            clicks=clicks,
+            interval=0.15,
+        )
+========== src/core/app_controller.py ==========
+
+import re
+import os
+import subprocess
+import time
+
+from pathlib import Path
+from dataclasses import dataclass
+
+import psutil
+from dotenv import load_dotenv
+from loguru import logger
+from pywinauto import Desktop
+
+load_dotenv()
+
+
+@dataclass
+class WindowInfo:
+    handle: int
+    pid: int
+    title: str
+    window_class: str
+
+
+class AppController:
+
+    def __init__(self):
+        self.executable = Path(
+            os.getenv(
+                "APP_CONTROLLER_PATH",
+                "C:/Program Files (x86)/GraphOn/"
+                "AppController/AppController.exe",
+            )
+        )
+
+        self.process_name = os.getenv(
+            "APP_CONTROLLER_PROCESS",
+            "AppController.exe",
+        )
+
+        self.window_class = os.getenv(
+            "APP_CONTROLLER_WINDOW_CLASS",
+            "DisplayClientWindowClass",
+        )
+
+        self.desktop = Desktop(backend="win32")
+
+    @staticmethod
+    def normalize_title(title: str) -> str:
+        """Corrige a codificação dos títulos remotos."""
+
+        if not title:
+            return ""
+
+        pattern = (
+            r"^(TOTVS|WinThor|PC Sistemas|"
+            r"Janela do Programa|\d{1,6}\s*-)"
+        )
+
+        if re.match(
+            pattern,
+            title,
+            flags=re.IGNORECASE,
+        ):
+            return title.strip()
+
+        try:
+            decoded = (
+                title.encode(
+                    "utf-16-le",
+                    errors="ignore",
+                )
+                .split(b"\x00", 1)[0]
+                .decode(
+                    "cp1252",
+                    errors="replace",
+                )
+                .strip()
+            )
+
+            if re.match(
+                pattern,
+                decoded,
+                flags=re.IGNORECASE,
+            ):
+                return decoded
+
+        except (UnicodeError, ValueError):
+            pass
+
+        return title.strip()
+
+    def get_processes(self) -> list[psutil.Process]:
+        processes = []
+
+        for process in psutil.process_iter(["name"]):
+            try:
+                name = process.info["name"] or ""
+
+                if name.lower() == self.process_name.lower():
+                    processes.append(process)
+
+            except (
+                psutil.NoSuchProcess,
+                psutil.AccessDenied,
+            ):
+                continue
+
+        return processes
+
+    def is_running(self) -> bool:
+        return bool(self.get_processes())
+
+    def get_windows(self) -> list[WindowInfo]:
+        windows = []
+
+        pids = {
+            process.pid
+            for process in self.get_processes()
+        }
+
+        if not pids:
+            return windows
+
+        for window in self.desktop.windows():
+            try:
+                pid = window.process_id()
+
+                if pid not in pids:
+                    continue
+
+                if window.class_name() != self.window_class:
+                    continue
+
+                if not window.is_visible():
+                    continue
+
+                rect = window.rectangle()
+
+                if rect.width() <= 0 or rect.height() <= 0:
+                    continue
+
+                title = self.normalize_title(
+                    window.window_text()
+                )
+
+                if not title:
+                    continue
+
+                windows.append(
+                    WindowInfo(
+                        handle=window.handle,
+                        pid=pid,
+                        title=title,
+                        window_class=window.class_name(),
+                    )
+                )
+
+            except Exception as error:
+                logger.debug(
+                    f"Janela indisponível: {error}"
+                )
+
+        return windows
+
+    def get_portal_window(self) -> WindowInfo:
+        return self.wait_for_window(
+            title_contains="TOTVS Cloud",
+            timeout=30,
+        )
+
+    def get_winthor_window(self) -> WindowInfo:
+        return self.wait_for_window(
+            title_contains="WinThor - versão",
+            timeout=30,
+        )
+
+    def start(self):
+        if self.is_running():
+            logger.info(
+                "App Controller já está em execução"
+            )
+            return
+
+        if not self.executable.is_file():
+            raise FileNotFoundError(
+                f"Executável não encontrado: "
+                f"{self.executable}"
+            )
+
+        logger.info("Iniciando App Controller")
+
+        subprocess.Popen(
+            [str(self.executable)],
+            cwd=str(self.executable.parent),
+        )
+
+    def wait_for_window(
+        self,
+        title_contains: str,
+        timeout: int = 60,
+    ) -> WindowInfo:
+
+        deadline = time.monotonic() + timeout
+
+        while time.monotonic() < deadline:
+
+            for window in self.get_windows():
+
+                if title_contains.lower() in window.title.lower():
+
+                    logger.success(
+                        f"Janela encontrada: {window.title}"
+                    )
+
+                    return window
+
+            time.sleep(1)
+
+        raise TimeoutError(
+            f"Janela não encontrada: {title_contains}"
+        )
+
+    def focus(self, handle: int):
+        valid_handles = {
+            window.handle
+            for window in self.get_windows()
+        }
+
+        if handle not in valid_handles:
+            raise RuntimeError(
+                "Janela inválida ou não pertence "
+                "ao App Controller"
+            )
+
+        window = self.desktop.window(
+            handle=handle
+        )
+
+        if window.is_minimized():
+            window.restore()
+
+        window.set_focus()
+
+        logger.info(
+            f"Janela selecionada: {handle}"
+        )
+
+        return window

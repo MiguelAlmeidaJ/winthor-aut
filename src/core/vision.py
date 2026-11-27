@@ -1,3 +1,4 @@
+import mss
 
 import time
 from pathlib import Path
@@ -36,14 +37,66 @@ class VisionEngine:
         self.confidence = confidence
 
     def capture(self, region=None):
-        screenshot = pyautogui.screenshot(
-            region=region
-        )
 
-        return cv2.cvtColor(
-            np.array(screenshot),
-            cv2.COLOR_RGB2BGR,
-        )
+        with mss.MSS() as sct:
+
+            if region is None:
+
+                # Preserva o comportamento anterior:
+                # captura padrão do monitor principal.
+                monitor = next(
+                    item
+                    for item in sct.monitors[1:]
+                    if item.get("is_primary")
+                )
+
+                capture_region = {
+                    "left": monitor["left"],
+                    "top": monitor["top"],
+                    "width": monitor["width"],
+                    "height": monitor["height"],
+                }
+
+            else:
+
+                left, top, width, height = region
+
+                if width <= 0 or height <= 0:
+                    raise ValueError(
+                        "Região de captura inválida"
+                    )
+
+                capture_region = {
+                    "left": left,
+                    "top": top,
+                    "width": width,
+                    "height": height,
+                }
+
+            virtual = sct.monitors[0]
+
+            if not (
+                capture_region["left"] >= virtual["left"]
+                and capture_region["top"] >= virtual["top"]
+                and capture_region["left"]
+                + capture_region["width"]
+                <= virtual["left"] + virtual["width"]
+                and capture_region["top"]
+                + capture_region["height"]
+                <= virtual["top"] + virtual["height"]
+            ):
+                raise RuntimeError(
+                    "Região fora da área de trabalho virtual"
+                )
+
+            screenshot = np.array(
+                sct.grab(capture_region)
+            )
+
+            return cv2.cvtColor(
+                screenshot,
+                cv2.COLOR_BGRA2BGR,
+            )
 
     def save_screenshot(
         self,

@@ -1,3 +1,5 @@
+import mss
+import mss.tools
 
 import argparse
 import ctypes
@@ -43,10 +45,8 @@ def capture_window(window, routine_code):
             "Rotina não está em primeiro plano"
         )
 
-    _, pid = (
-        win32process.GetWindowThreadProcessId(
-            handle
-        )
+    _, pid = win32process.GetWindowThreadProcessId(
+        handle
     )
 
     if pid != window.pid:
@@ -58,16 +58,6 @@ def capture_window(window, routine_code):
         win32gui.GetWindowRect(handle)
     )
 
-    screen_width, screen_height = (
-        pyautogui.size()
-    )
-
-    left = max(0, left)
-    top = max(0, top)
-
-    right = min(screen_width, right)
-    bottom = min(screen_height, bottom)
-
     width = right - left
     height = bottom - top
 
@@ -75,13 +65,6 @@ def capture_window(window, routine_code):
         raise RuntimeError(
             "Dimensões inválidas da janela"
         )
-
-    region = (
-        left,
-        top,
-        width,
-        height,
-    )
 
     directory = (
         Path("storage")
@@ -103,11 +86,86 @@ def capture_window(window, routine_code):
         f"routine_{routine_code}_{timestamp}.png"
     )
 
-    screenshot = pyautogui.screenshot(
-        region=region
-    )
+    with mss.MSS() as sct:
 
-    screenshot.save(filename)
+        virtual_screen = sct.monitors[0]
+
+        logger.info(
+            f"Área de trabalho virtual: "
+            f"{virtual_screen}"
+        )
+
+        for index, monitor in enumerate(
+            sct.monitors[1:],
+            start=1,
+        ):
+            logger.info(
+                f"Monitor {index}: {monitor}"
+            )
+
+        virtual_left = virtual_screen["left"]
+        virtual_top = virtual_screen["top"]
+
+        virtual_right = (
+            virtual_left
+            + virtual_screen["width"]
+        )
+
+        virtual_bottom = (
+            virtual_top
+            + virtual_screen["height"]
+        )
+
+        if not (
+            left >= virtual_left
+            and top >= virtual_top
+            and right <= virtual_right
+            and bottom <= virtual_bottom
+        ):
+            raise RuntimeError(
+                "Janela parcialmente fora da "
+                "área de trabalho virtual"
+            )
+
+        region = {
+            "left": left,
+            "top": top,
+            "width": width,
+            "height": height,
+        }
+
+        # Revalida a janela imediatamente
+        # antes da captura.
+
+        if win32gui.GetForegroundWindow() != handle:
+            raise RuntimeError(
+                "Foco perdido antes da captura"
+            )
+
+        if win32gui.GetWindowRect(handle) != (
+            left, top, right, bottom
+        ):
+            raise RuntimeError(
+                "Janela mudou de posição"
+            )
+
+        screenshot = sct.grab(region)
+
+        if (
+            win32gui.GetForegroundWindow() != handle
+            or win32gui.GetWindowRect(handle) != (
+                left, top, right, bottom
+            )
+        ):
+            raise RuntimeError(
+                "Janela alterada durante a captura"
+            )
+
+        mss.tools.to_png(
+            screenshot.rgb,
+            screenshot.size,
+            output=str(filename),
+        )
 
     logger.info(
         f"Rotina: {routine_code}"
@@ -118,15 +176,11 @@ def capture_window(window, routine_code):
     )
 
     logger.info(
-        f"Handle: {handle}"
+        f"Handle: {handle} | PID: {pid}"
     )
 
     logger.info(
-        f"PID: {pid}"
-    )
-
-    logger.info(
-        f"Região: {region}"
+        f"Região: ({left}, {top}, {width}, {height})"
     )
 
     logger.info(
