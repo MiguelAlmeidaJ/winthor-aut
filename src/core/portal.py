@@ -1,3 +1,5 @@
+import win32gui
+
 import psutil
 import win32gui
 import win32con
@@ -61,6 +63,49 @@ class PortalClient:
         logger.success("Portal TOTVS conectado")
 
         return self
+    
+    def normalize_icon_selection(self):
+        self.input.assert_focus()
+
+        region = self.get_region()
+
+        left, top, width, height = region
+
+        x = left + int(width * 0.50)
+        y = top + int(height * 0.45)
+
+        point_handle = win32gui.WindowFromPoint(
+            (x, y)
+        )
+
+        root_handle = win32gui.GetAncestor(
+            point_handle,
+            2,
+        )
+
+        if root_handle != self.window.handle:
+            raise RuntimeError(
+                "Área de normalização pertence "
+                "a outra janela"
+            )
+
+        if self.get_region() != region:
+            raise RuntimeError(
+                "Portal mudou de posição"
+            )
+
+        self.input.assert_focus()
+
+        logger.info(
+            "Normalizando seleção dos ícones"
+        )
+
+        self.input.click_at(x, y)
+
+        if not self.dry_run:
+            time.sleep(0.8)
+
+        self.input.assert_focus()
 
     def get_region(self):
         if self.window is None:
@@ -326,6 +371,21 @@ class PortalClient:
             "continua em execução"
         )
 
+    def get_winthor_icon_region(self):
+        left, top, width, height = self.get_region()
+
+        if width < 1000 or height < 600:
+            raise RuntimeError(
+                "Portal precisa estar maximizado"
+            )
+
+        return (
+            left + int(width * 0.385),
+            top + int(height * 0.075),
+            int(width * 0.06),
+            int(height * 0.11),
+        )
+
 
     def open_winthor(self):
         if self.window is None:
@@ -333,19 +393,18 @@ class PortalClient:
 
         self.input.assert_focus()
 
-        existing_windows = [
+        # Impede a abertura de uma segunda aplicação
+        # ou a interação com uma sessão já ocupada.
+        other_windows = [
             window
             for window in self.controller.get_windows()
             if window.pid == self.window.pid
-            and window.title.casefold().startswith(
-                "winthor"
-            )
+            and window.handle != self.window.handle
         ]
 
-        if existing_windows:
+        if other_windows:
             raise RuntimeError(
-                "Já existe uma janela WinThor aberta. "
-                "Feche-a antes deste teste."
+                "Existem outras janelas abertas na sessão"
             )
 
         previous_handles = {
@@ -353,25 +412,85 @@ class PortalClient:
             for window in self.controller.get_windows()
         }
 
-        region = self.get_region()
+        portal_region = self.get_region()
 
-        icon = self.vision.wait_for(
-            "portal/icon_winthor.png",
-            region=region,
+        # Verifica se já existe um formulário de login
+        # renderizado sobre o portal.
+        login_screen = self.vision.find(
+            "winthor_login/login_screen.png",
+            region=portal_region,
+            confidence=0.97,
+        )
+
+        if login_screen is not None:
+            raise RuntimeError(
+                "Já existe um formulário de login aberto"
+            )
+
+        # Remove a seleção dos ícones.
+        self.normalize_icon_selection()
+
+        # Restringe a busca exclusivamente ao WinThor.
+        icon_region = self.get_winthor_icon_region()
+
+        logger.info(
+            f"Região de reconhecimento: {icon_region}"
+        )
+
+        icon = self.vision.wait_for_any(
+            templates=(
+                "portal/icon_winthor_normal.png",
+                "portal/icon_winthor.png",
+            ),
+            region=icon_region,
             confidence=0.97,
             timeout=15,
         )
 
         self.input.assert_focus()
 
-        if self.get_region() != region:
+        if self.get_region() != portal_region:
             raise RuntimeError(
                 "A janela do portal mudou de posição"
             )
 
-        logger.info("Ícone do WinThor localizado")
-
         x, y = icon.center
+
+        point_handle = win32gui.WindowFromPoint(
+            (x, y)
+        )
+
+        root_handle = win32gui.GetAncestor(
+            point_handle,
+            2,
+        )
+
+        if root_handle != self.window.handle:
+            raise RuntimeError(
+                "Ícone pertence a outra janela"
+            )
+
+        _, current_pid = (
+            win32process.GetWindowThreadProcessId(
+                point_handle
+            )
+        )
+
+        if current_pid != self.window.pid:
+            raise RuntimeError(
+                "Processo proprietário divergente"
+            )
+
+        self.input.assert_focus()
+
+        logger.success(
+            "Ícone do WinThor validado"
+        )
+
+        logger.debug(
+            f"Coordenadas: ({x}, {y}) | "
+            f"Confiança: {icon.confidence:.2%}"
+        )
 
         self.input.click_at(
             x,
@@ -383,9 +502,10 @@ class PortalClient:
             logger.success(
                 "[DRY-RUN] Abertura do WinThor simulada"
             )
+
             return previous_handles
 
-        logger.info(
+        logger.success(
             "Solicitação de abertura do WinThor enviada"
         )
 

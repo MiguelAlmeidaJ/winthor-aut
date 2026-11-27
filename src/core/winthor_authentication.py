@@ -1,4 +1,4 @@
-
+import pyautogui
 import time
 
 import win32gui
@@ -6,7 +6,7 @@ import win32process
 
 from loguru import logger
 
-from src.core.app_controller import AppController
+from src.core.app_controller import AppController, WindowInfo
 from src.core.authentication import CloudAuthentication
 from src.core.credentials import CredentialStore
 from src.core.vision import VisionEngine
@@ -29,54 +29,34 @@ class WinThorAuthentication:
         self.window = None
         self.input = None
 
-    def attach(self, timeout=60):
+
+    def attach(self, timeout=90):
         logger.info(
             "Aguardando autenticação interna do WinThor"
         )
 
         deadline = time.monotonic() + timeout
 
+        activation_attempts = 0
+        max_activation_attempts = 3
+
+        detected = set()
+
         while time.monotonic() < deadline:
 
-            windows = [
-                window
-                for window in self.controller.get_windows()
-                if window.title.casefold()
-                == self.LOGIN_TITLE.casefold()
-            ]
+            pids = {
+                process.pid
+                for process in self.controller.get_processes()
+            }
 
-            if len(windows) > 1:
+            if not pids:
                 raise RuntimeError(
-                    "Múltiplas janelas de autenticação"
+                    "App Controller não está em execução"
                 )
-
-            if not windows:
-                time.sleep(0.5)
-                continue
-
-            candidate = windows[0]
-
-            self.controller.focus(candidate.handle)
-
-            time.sleep(0.5)
-
-            if (
-                win32gui.GetForegroundWindow()
-                != candidate.handle
-            ):
-                raise RuntimeError(
-                    "Não foi possível garantir o foco "
-                    "da janela de autenticação"
-                )
-
-            region = self.cloud.get_region(
-                candidate.handle
-            )
 
             match = self.vision.find(
                 f"{self.TEMPLATE_DIR}/login_screen.png",
-                region=region,
-                confidence=0.95,
+                confidence=0.97,
             )
 
             if match is None:
@@ -87,51 +67,203 @@ class WinThorAuthentication:
                 match.center
             )
 
-            root_handle = win32gui.GetAncestor(
+            if not point_handle:
+                time.sleep(0.5)
+                continue
+
+            root = win32gui.GetAncestor(
                 point_handle,
                 2,
             )
 
-            if root_handle != candidate.handle:
-                raise RuntimeError(
-                    "Formulário pertence a outra janela"
+            if not root:
+                time.sleep(0.5)
+                continue
+
+            _, pid = (
+                win32process.GetWindowThreadProcessId(root)
+            )
+
+            if pid not in pids:
+                time.sleep(0.5)
+                continue
+
+            title = self.controller.normalize_title(
+                win32gui.GetWindowText(root)
+            )
+
+            window_class = win32gui.GetClassName(root)
+
+            if window_class != self.controller.window_class:
+                time.sleep(0.5)
+                continue
+
+            standalone = (
+                title.strip().casefold()
+                == self.LOGIN_TITLE.casefold()
+            )
+
+            embedded = (
+                title.strip().casefold().startswith(
+                    "totvs cloud - linha winthor -"
+                )
+            )
+
+            if not standalone and not embedded:
+                time.sleep(0.5)
+                continue
+
+            identity = (root, title)
+
+            if identity not in detected:
+                detected.add(identity)
+
+                logger.info(f"Janela proprietária: {title}")
+                logger.info(f"Handle: {root}")
+                logger.info(f"PID: {pid}")
+
+                logger.info(
+                    "Modo de autenticação: "
+                    + (
+                        "INDEPENDENTE"
+                        if standalone
+                        else "INCORPORADO"
+                    )
                 )
 
-            self.window = candidate
+            foreground = win32gui.GetForegroundWindow()
+
+            # O formulário incorporado precisa ser ativado
+            # mesmo quando o portal está em primeiro plano.
+            if embedded or foreground != root:
+
+                if activation_attempts >= max_activation_attempts:
+                    raise RuntimeError(
+                        "Não foi possível ativar "
+                        "o formulário de autenticação"
+                    )
+
+                activation_attempts += 1
+
+                logger.info(
+                    f"Ativando formulário: tentativa "
+                    f"{activation_attempts}/"
+                    f"{max_activation_attempts}"
+                )
+
+                if standalone:
+
+                    wrapper = self.controller.desktop.window(
+                        handle=root
+                    )
+
+                    wrapper.set_focus()
+
+                else:
+
+                    # Confirma novamente a presença do
+                    # formulário antes de realizar o clique.
+                    current_match = self.vision.find(
+                        f"{self.TEMPLATE_DIR}/login_screen.png",
+                        confidence=0.97,
+                    )
+
+                    if current_match is None:
+                        time.sleep(0.5)
+                        continue
+
+                    x, y = current_match.center
+
+                    current_handle = win32gui.WindowFromPoint(
+                        (x, y)
+                    )
+
+                    current_root = win32gui.GetAncestor(
+                        current_handle,
+                        2,
+                    )
+
+                    if current_root != root:
+                        time.sleep(0.5)
+                        continue
+
+                    _, current_pid = (
+                        win32process.GetWindowThreadProcessId(
+                            current_handle
+                        )
+                    )
+
+                    if current_pid != pid:
+                        raise RuntimeError(
+                            "Formulário pertence a outro processo"
+                        )
+
+                    if self.dry_run:
+                        logger.info(
+                            "Ativação de foco durante simulação"
+                        )
+
+                    logger.debug(
+                        f"Clique de ativação: ({x}, {y})"
+                    )
+
+                    pyautogui.click(x, y)
+
+                time.sleep(1)
+
+                # O handle pode ter mudado após a ativação.
+                # Reinicia a identificação.
+                continue
+            
+            if not standalone:
+                logger.warning(
+                    "Aguardando conversão do formulário "
+                    "em janela independente"
+                )
+
+                time.sleep(0.5)
+                continue
+
+            region = self.cloud.get_region(root)
+
+            match = self.vision.find(
+                f"{self.TEMPLATE_DIR}/login_screen.png",
+                region=region,
+                confidence=0.97,
+            )
+
+            if match is None:
+                time.sleep(0.5)
+                continue
+
+            self.window = WindowInfo(
+                handle=root,
+                pid=pid,
+                title=title,
+                window_class=window_class,
+            )
 
             self.input = InputController(
                 vision=self.vision,
-                target_handle=candidate.handle,
+                target_handle=root,
                 dry_run=self.dry_run,
             )
 
             self.input.assert_focus()
+            self.assert_point(*match.center)
 
             logger.success(
-                "Janela de autenticação identificada"
+                "Formulário de autenticação identificado"
             )
 
-            logger.info(
-                f"Título: {self.window.title}"
-            )
-
-            logger.info(
-                f"Handle: {self.window.handle}"
-            )
-
-            logger.info(
-                f"PID: {self.window.pid}"
-            )
-
-            logger.info(
-                f"Região: {region}"
-            )
+            logger.info(f"Handle final: {root}")
+            logger.info(f"Região: {region}")
 
             return self
 
         raise TimeoutError(
-            "Janela PC Sistemas - Controle de Acesso "
-            "não localizada ou não validada"
+            "Não foi possível validar o formulário "
+            "de autenticação interna do WinThor"
         )
 
     def get_region(self):

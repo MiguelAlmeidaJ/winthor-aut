@@ -3,6 +3,7 @@ import time
 
 import pyautogui
 import win32gui
+import win32process
 
 from loguru import logger
 
@@ -72,10 +73,37 @@ class CloudAuthentication:
 
         if region[2] <= 0 or region[3] <= 0:
             raise RuntimeError(
-                "Região de autenticação inválida"
+                "Região da janela inválida"
             )
 
         return region
+
+    def assert_point(self, window, x, y):
+        if win32gui.GetForegroundWindow() != window.handle:
+            raise RuntimeError(
+                "Janela de autenticação perdeu o foco"
+            )
+
+        point_handle = win32gui.WindowFromPoint((x, y))
+
+        root_handle = win32gui.GetAncestor(
+            point_handle,
+            2,
+        )
+
+        if root_handle != window.handle:
+            raise RuntimeError(
+                "Coordenada pertence a outra janela"
+            )
+
+        _, pid = win32process.GetWindowThreadProcessId(
+            point_handle
+        )
+
+        if pid != window.pid:
+            raise RuntimeError(
+                "Coordenada pertence a outro processo"
+            )
 
     def login(self):
         window = self.wait_for_login()
@@ -101,25 +129,22 @@ class CloudAuthentication:
             confidence=0.97,
         )
 
-        logger.success("Ambiente de conexão validado")
+        logger.success(
+            "Ambiente de conexão validado"
+        )
 
         user_field = self.vision.wait_for(
             "authentication/field_user.png",
             region=region,
             timeout=10,
+            confidence=0.95,
         )
 
         password_field = self.vision.wait_for(
             "authentication/field_password.png",
             region=region,
             timeout=10,
-        )
-
-        connect_button = self.vision.wait_for(
-            "authentication/btn_connect.png",
-            region=region,
-            timeout=10,
-            confidence=0.97,
+            confidence=0.95,
         )
 
         if user_field.y >= password_field.y:
@@ -127,15 +152,38 @@ class CloudAuthentication:
                 "Posição dos campos de login inválida"
             )
 
-        if password_field.y >= connect_button.y:
-            raise RuntimeError(
-                "Posição do botão Conectar inválida"
-            )
+        user_x = (
+            user_field.x
+            + int(user_field.width * 0.75)
+        )
+
+        user_y = user_field.center[1]
+
+        password_x = (
+            password_field.x
+            + int(password_field.width * 0.75)
+        )
+
+        password_y = password_field.center[1]
+
+        self.assert_point(
+            window,
+            user_x,
+            user_y,
+        )
+
+        self.assert_point(
+            window,
+            password_x,
+            password_y,
+        )
 
         if self.dry_run:
+            logger.info("[DRY-RUN] Limpar campo usuário")
             logger.info("[DRY-RUN] Preencher usuário")
+            logger.info("[DRY-RUN] Limpar campo senha")
             logger.info("[DRY-RUN] Preencher senha")
-            logger.info("[DRY-RUN] Clicar em Conectar")
+            logger.info("[DRY-RUN] Pressionar Enter")
             logger.success("Simulação concluída")
             return
 
@@ -147,33 +195,52 @@ class CloudAuthentication:
         ):
             if not value.isascii() or not value.isprintable():
                 raise RuntimeError(
-                    "Credencial requer método de entrada Unicode"
+                    "Credencial requer entrada Unicode"
                 )
 
         logger.info("Preenchendo usuário")
 
-        input_controller.click_at(
-            user_field.x + int(user_field.width * 0.75),
-            user_field.center[1],
+        self.assert_point(
+            window,
+            user_x,
+            user_y,
         )
 
-        input_controller.hotkey("ctrl", "a")
-        input_controller.write(credentials.username)
+        input_controller.click_at(
+            user_x,
+            user_y,
+        )
+
+        input_controller.clear_field()
+
+        time.sleep(0.2)
+
+        input_controller.write(
+            credentials.username
+        )
 
         logger.info("Preenchendo senha")
 
-        input_controller.click_at(
-            password_field.x
-            + int(password_field.width * 0.75),
-            password_field.center[1],
+        self.assert_point(
+            window,
+            password_x,
+            password_y,
         )
 
-        input_controller.hotkey("ctrl", "a")
-        input_controller.write(credentials.password)
+        input_controller.click_at(
+            password_x,
+            password_y,
+        )
+
+        input_controller.clear_field()
+
+        time.sleep(0.2)
+
+        input_controller.write(
+            credentials.password
+        )
 
         del credentials
-        
-        logger.info("Solicitando autenticação")
 
         input_controller.assert_focus()
 
@@ -182,7 +249,25 @@ class CloudAuthentication:
                 "A janela de autenticação mudou de posição"
             )
 
+        self.vision.wait_for(
+            "authentication/environment.png",
+            region=region,
+            timeout=10,
+            confidence=0.97,
+        )
+
+        input_controller.assert_focus()
+
+        logger.info(
+            "Solicitando autenticação através do Enter"
+        )
+
         input_controller.press("enter")
+
+        portal = self.wait_for_portal(
+            pid=window.pid,
+            timeout=60,
+        )
 
         logger.success(
             "Autenticação na TOTVS Cloud concluída"

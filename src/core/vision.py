@@ -127,6 +127,55 @@ class VisionEngine:
             confidence=max_value,
         )
 
+
+    def wait_for_any(
+        self,
+        templates,
+        timeout=30,
+        region=None,
+        confidence=None,
+    ):
+        deadline = time.monotonic() + timeout
+
+        while time.monotonic() < deadline:
+
+            matches = []
+
+            for template in templates:
+
+                match = self.find(
+                    template,
+                    region=region,
+                    confidence=confidence,
+                )
+
+                if match is not None:
+                    matches.append(
+                        (template, match)
+                    )
+
+            if matches:
+
+                template, best_match = max(
+                    matches,
+                    key=lambda item: item[1].confidence,
+                )
+
+                logger.success(
+                    f"Template localizado: {template} | "
+                    f"Confiança: "
+                    f"{best_match.confidence:.2%}"
+                )
+
+                return best_match
+
+            time.sleep(0.5)
+
+        raise TimeoutError(
+            f"Nenhum template localizado: {templates}"
+        )
+
+
     def wait_for(
         self,
         template_name,
